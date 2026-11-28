@@ -53,8 +53,10 @@ export type FastifyLikeHandler = (
 ) => Promise<void>;
 
 export interface FastifyAuth {
-  /** Mount as `{ preHandler: [auth.requireAuth] }`. */
+  /** Mount as `{ preHandler: [auth.requireAuth] }`. A person's session only: a delegation is refused 403 `token_kind_not_allowed`. */
   requireAuth: FastifyLikeHandler;
+  /** Any verified kind. Mount ONLY on the route that takes a delegation (a channel grant), and check `principal.kind`, `scope` and `aud` there. */
+  requireAuthAnyKind: FastifyLikeHandler;
   /** Mount AFTER requireAuth, on organisation-scoped routes only. */
   requireOrgMembership: FastifyLikeHandler;
 }
@@ -76,7 +78,7 @@ export function createFastifyAuth(client: AuthClient): FastifyAuth {
     );
   }
 
-  const requireAuth: FastifyLikeHandler = async (request, reply) => {
+  const gate = (anyKind: boolean): FastifyLikeHandler => async (request, reply) => {
     const token = bearerFrom(request);
     if (token === null) {
       await reply.status(401).send({ error: 'missing_bearer_token' });
@@ -95,6 +97,11 @@ export function createFastifyAuth(client: AuthClient): FastifyAuth {
       return;
     }
 
+    if (!anyKind && result.principal.kind !== 'session') {
+      await reply.status(403).send({ error: 'token_kind_not_allowed' });
+      return;
+    }
+
     // Substitute, never validate: drop every x-user-* the caller sent, then set the
     // canonical names from the verified principal.
     for (const name of Object.keys(request.headers)) {
@@ -105,6 +112,8 @@ export function createFastifyAuth(client: AuthClient): FastifyAuth {
     request.principal = result.principal;
     // Returning without replying is how a Fastify preHandler continues. There is no next().
   };
+  const requireAuth = gate(false);
+  const requireAuthAnyKind = gate(true);
 
   const requireOrgMembership: FastifyLikeHandler = async (request, reply) => {
     const principal = request.principal as Principal | undefined;
@@ -134,5 +143,5 @@ export function createFastifyAuth(client: AuthClient): FastifyAuth {
     // Organisation headers are untouched: validated, never substituted.
   };
 
-  return { requireAuth, requireOrgMembership };
+  return { requireAuth, requireAuthAnyKind, requireOrgMembership };
 }
