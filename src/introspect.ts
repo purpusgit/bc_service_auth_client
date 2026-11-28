@@ -22,8 +22,23 @@
  * the negative cache for 5 seconds per token while it flaps.
  */
 
+/**
+ * What the token IS, beyond whose it is (COURIER-1, NLQ-01's F1 on specs#2200). A session token is `kind: 'session'`; a delegation
+ * (an agent's, or a chat channel grant) is `kind: 'delegation'` and carries the scope it was minted for, the one audience it is
+ * addressed to and its `jti`. Only present when the client asks `/token/introspect` (see `introspection` on the options): `/token/validate`
+ * answers for session tokens alone, so there the kind is always `'session'` and the rest is absent.
+ */
+export interface TokenClaims {
+  kind: 'session' | 'delegation';
+  scope?: string;
+  aud?: string;
+  jti?: string;
+}
+
+export type IntrospectionEndpoint = 'validate' | 'introspect';
+
 export type Introspection =
-  | { kind: 'verified'; userId: string }
+  | { kind: 'verified'; userId: string; claims: TokenClaims }
   | { kind: 'refused' }
   | { kind: 'indeterminate'; reason: string };
 
@@ -31,11 +46,12 @@ export async function introspect(
   authServiceBaseUrl: string,
   token: string,
   timeoutMs: number,
+  endpoint: IntrospectionEndpoint = 'validate',
 ): Promise<Introspection> {
   let res: Response;
 
   try {
-    res = await fetch(`${authServiceBaseUrl}/token/validate`, {
+    res = await fetch(`${authServiceBaseUrl}/token/${endpoint}`, {
       method: 'POST',
       headers: { Authorization: `Bearer ${token}` },
       signal: AbortSignal.timeout(timeoutMs),
@@ -63,7 +79,8 @@ export async function introspect(
   }
 
   // service_auth /token/validate answers { success, message, data: { userId } }.
-  const userId = (body as { data?: { userId?: unknown } })?.data?.userId;
+  const data = (body as { data?: Record<string, unknown> })?.data;
+  const userId = data?.userId;
 
   if (typeof userId !== 'string' || userId === '') {
     // A 2xx with no principal in it is an upstream contract break, not a bad credential.
@@ -71,5 +88,19 @@ export async function introspect(
     return { kind: 'indeterminate', reason: 'auth service returned 2xx without a userId' };
   }
 
-  return { kind: 'verified', userId };
+  return { kind: 'verified', userId, claims: claimsOf(endpoint, data ?? {}) };
+}
+
+/**
+ * The claims of a verified answer. `/token/validate` only ever verifies a session, so that is what it is. `/token/introspect` says what
+ * the token is in `typ`: anything other than the literal `'delegation'` is read as a session, EXCEPT that a `typ` that is neither is not
+ * trusted as a session: it is read as a delegation with no scope, so a future token kind can never be mistaken for a full session by a
+ * route that only asks "is it a session".
+ */
+function claimsOf(endpoint: IntrospectionEndpoint, data: Record<string, unknown>): TokenClaims {
+  if (endpoint === 'validate') return { kind: 'session' };
+  const typ = data.typ;
+  const str = (v: unknown) => (typeof v === 'string' && v !== '' ? v : undefined);
+  if (typ === 'session') return { kind: 'session' };
+  return { kind: 'delegation', scope: str(data.scope), aud: str(data.aud), jti: str(data.jti) };
 }

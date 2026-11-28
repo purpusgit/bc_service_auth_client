@@ -272,3 +272,15 @@ This is the donor's shape and it is better than a per-route flag: a deliberate e
 - **Node ≥ 18** — uses native `fetch` and `AbortSignal.timeout`, so there is no HTTP dependency.
 - Compiled to **CommonJS**, which both the CommonJS services and the ESM ones can consume.
 - `createAuthClient` takes a second `internals` argument used only by the conformance suite to drive the clock. Production callers pass one argument.
+
+
+## Token kinds: a delegation is not a session (0.2.0)
+
+`/token/validate` (the default) verifies a person's session and nothing else, so every principal is `kind: 'session'` and nothing changes for a service that does not opt in.
+
+A service that must also accept a **delegation** (an agent's, or a chat channel grant from Courier) sets `introspection: 'introspect'`, which asks `/token/introspect`. The principal then carries `kind` (`'session'` or `'delegation'`) and, for a delegation, `scope`, `aud` (the one service it is addressed to) and `jti`.
+
+- `requireAuth` takes **sessions only**: a delegation is refused `403 token_kind_not_allowed` and the handler never runs. So switching a service to `'introspect'` does not make any existing route accept a grant.
+- `requireAuthAnyKind` takes any verified kind. Mount it **only** on the route that takes a delegation, and check `principal.kind`, `scope` and `aud` there (for a channel grant: `kind === 'delegation'`, `scope === 'nlq.channel'`, `aud` equal to this service). The package does not decide which scopes a route accepts.
+- An answer that does not say it is a session (no `typ`, or one nobody knows) is read as a delegation, never as a session.
+- The same pair exists on the Fastify adapter (`createFastifyAuth`).

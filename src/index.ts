@@ -40,7 +40,7 @@ export type ExpressLikeHandler = (
   next: () => void,
 ) => void | Promise<void>;
 
-import { introspect, type Introspection } from './introspect';
+import { introspect, type Introspection, type IntrospectionEndpoint, type TokenClaims } from './introspect';
 import { TtlCache } from './cache';
 
 export type { Introspection };
@@ -106,6 +106,18 @@ function tokenExpiryMs(token: string): number | undefined {
 export interface Principal {
   /** The verified subject. The access token carries `{ userId }` and nothing else. */
   userId: string;
+  /**
+   * What the token is: `'session'` (a person's signed-in session) or `'delegation'` (an agent's, or a chat channel grant, acting for the person).
+   * With the default introspection every principal is a `'session'`. A route that takes a delegation must say so (`requireAuthAnyKind`) and then
+   * check `scope` and `aud` itself; `requireAuth` refuses a delegation.
+   */
+  kind: TokenClaims['kind'];
+  /** Delegations only: the scope it was minted for. */
+  scope?: string;
+  /** Delegations only: the one audience (service) it is addressed to. */
+  aud?: string;
+  /** Delegations only: the token id. */
+  jti?: string;
   /** Whatever `resolveLocalIdentity` returned, when one was supplied. */
   local?: unknown;
 }
@@ -162,10 +174,19 @@ export interface AuthClientOptions {
   resolveLocalIdentity?: LocalIdentityResolver;
   /** Introspection timeout. Not a security parameter. */
   timeoutMs?: number;
+  /**
+   * Which service_auth route verifies the token. Default `'validate'` (`/token/validate`: session tokens only, exactly as before, so no existing
+   * service changes). `'introspect'` (`/token/introspect`) also verifies delegations and reports what the token is, which a service that accepts
+   * a channel grant needs. With `'introspect'`, `requireAuth` STILL refuses a delegation on every route; only `requireAuthAnyKind` lets one through.
+   */
+  introspection?: IntrospectionEndpoint;
 }
 
 export interface AuthClient {
+  /** A person's session only. A delegation (any kind) is refused 403 `token_kind_not_allowed`, so a service can accept grants on a few routes without every route taking them. */
   requireAuth: ExpressLikeHandler;
+  /** Any verified kind. Mount ONLY on the route that takes a delegation, and check `principal.kind`, `scope` and `aud` there. */
+  requireAuthAnyKind: ExpressLikeHandler;
   requireOrgMembership: ExpressLikeHandler;
   /**
    * The framework-agnostic core: verify a bearer token and resolve its principal.
@@ -247,6 +268,10 @@ export function createAuthClient(
   const baseUrl = options.authServiceBaseUrl.replace(/\/+$/, '');
   const timeoutMs = options.timeoutMs ?? 5_000;
   const { isMemberOf, resolveLocalIdentity } = options;
+  const endpoint: IntrospectionEndpoint = options.introspection ?? 'validate';
+  if (endpoint !== 'validate' && endpoint !== 'introspect') {
+    throw new Error("createAuthClient: introspection must be 'validate' or 'introspect'");
+  }
 
   // There is no stale mode. An expired entry must not be served even during an outage:
   // 60 seconds is the revocation reach, and serving past it silently extends it.
@@ -264,7 +289,7 @@ export function createAuthClient(
     if (existing) return existing;
 
     const pending = (async (): Promise<Resolution> => {
-      const outcome = await introspect(baseUrl, token, timeoutMs);
+      const outcome = await introspect(baseUrl, token, timeoutMs, endpoint);
 
       if (outcome.kind === 'refused') {
         negative.set(token, true);
@@ -278,7 +303,7 @@ export function createAuthClient(
         return outcome;
       }
 
-      let principal: Principal = { userId: outcome.userId };
+      let principal: Principal = { userId: outcome.userId, ...outcome.claims };
 
       if (resolveLocalIdentity) {
         let local: unknown;
@@ -299,7 +324,7 @@ export function createAuthClient(
           negative.set(token, true);
           return { kind: 'refused' };
         }
-        principal = { userId: outcome.userId, local };
+        principal = { userId: outcome.userId, ...outcome.claims, local };
       }
 
       // THE ENTRY NEVER OUTLIVES THE TOKEN. The 60s bounds how long a REVOKED credential
@@ -337,7 +362,7 @@ export function createAuthClient(
     return pending;
   }
 
-  const requireAuth: ExpressLikeHandler = async (
+  const gate = (anyKind: boolean): ExpressLikeHandler => async (
     req: ExpressLikeRequest,
     res: ExpressLikeResponse,
     next: () => void,
@@ -362,10 +387,19 @@ export function createAuthClient(
       return;
     }
 
+    if (!anyKind && result.principal.kind !== 'session') {
+      // A good credential of the wrong kind: 403, not 401 (a refresh cannot help), and the handler never runs. This is what keeps a channel grant
+      // from passing as a person's session on every route that did not ask for it.
+      res.status(403).json({ error: 'token_kind_not_allowed' });
+      return;
+    }
+
     (req as ExpressLikeRequest & { principal?: Principal }).principal = result.principal;
     substituteUserHeaders(req, result.principal);
     next();
   };
+  const requireAuth = gate(false);
+  const requireAuthAnyKind = gate(true);
 
   /**
    * Organisation membership. Mount this AFTER requireAuth on org-scoped routes only.
@@ -417,6 +451,7 @@ export function createAuthClient(
 
   return {
     requireAuth,
+    requireAuthAnyKind,
     requireOrgMembership,
     verify: resolve,
     isMemberOfOrganisation: async (principal: Principal, organisationId: string) =>
