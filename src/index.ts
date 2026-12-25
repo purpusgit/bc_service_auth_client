@@ -42,12 +42,36 @@ export type ExpressLikeHandler = (
 
 import { introspect, type Introspection } from './introspect';
 import { TtlCache } from './cache';
+import {
+  decideMembership,
+  toVerdict,
+  type MembershipContext,
+  type MembershipVerdict,
+  type OrgMembershipOptions,
+} from './membership';
 
 export type { Introspection };
 export { TtlCache } from './cache';
 export { createFastifyAuth } from './fastify';
 export type { FastifyAuth, FastifyLikeRequest, FastifyLikeReply } from './fastify';
 export { introspect };
+export {
+  orgsMembership,
+  decideMembership,
+  realOrgIdentifier,
+  toVerdict,
+  PLACEHOLDER_ORG_IDENTIFIER,
+  MEMBERSHIP_YES_TTL_MS,
+  MEMBERSHIP_NO_TTL_MS,
+} from './membership';
+export type {
+  MembershipContext,
+  MembershipVerdict,
+  MembershipRefusal,
+  OrgMembershipOptions,
+  OrgsMembershipOptions,
+  MembershipDecision,
+} from './membership';
 
 /**
  * Positive cache lifetime. THIS IS A SECURITY PARAMETER, NOT A TUNING KNOB, and it is
@@ -110,10 +134,16 @@ export interface Principal {
   local?: unknown;
 }
 
+/**
+ * Is this principal a member of this organisation? A boolean, or (M4) the richer verdict that carries the organisation orgs
+ * resolved and why not. The third argument is optional and additive: a two-argument predicate is unaffected.
+ * `orgsMembership` (./membership) is the ready-made one.
+ */
 export type MembershipPredicate = (
   principal: Principal,
   organisationId: string,
-) => boolean | Promise<boolean>;
+  context?: MembershipContext,
+) => boolean | MembershipVerdict | Promise<boolean | MembershipVerdict>;
 
 /**
  * What a resolver is given in addition to the principal.
@@ -180,7 +210,11 @@ export interface AuthClient {
    */
   verify(bearerToken: string): Promise<Resolution>;
   /** The membership verdict, framework-agnostic. Throws only if the predicate throws. */
-  isMemberOfOrganisation(principal: Principal, organisationId: string): Promise<boolean>;
+  isMemberOfOrganisation(principal: Principal, organisationId: string, context?: MembershipContext): Promise<boolean>;
+  /** The richer verdict (M4): standing, isMember, the organisation orgs resolved, and why not. Throws only if the predicate throws. */
+  membershipOf(principal: Principal, organisationId: string, context?: MembershipContext): Promise<MembershipVerdict>;
+  /** requireOrgMembership with options: `membersOnly`, and `orgFrom` for an organisation in the path, query or body. */
+  requireOrgMembershipWith(options: OrgMembershipOptions): ExpressLikeHandler;
   invalidate(token: string): void;
   clear(): void;
 }
@@ -378,49 +412,55 @@ export function createAuthClient(
    * Omitting the header is NOT a bypass: a route that asks for this check refuses when
    * no organisation is named.
    */
-  const requireOrgMembership: ExpressLikeHandler = async (
-    req: ExpressLikeRequest,
-    res: ExpressLikeResponse,
-    next: () => void,
-  ) => {
-    const principal = (req as ExpressLikeRequest & { principal?: Principal }).principal;
-    if (!principal) {
-      // Wiring error, not a caller error: requireOrgMembership without requireAuth.
-      res.status(500).json({ error: 'auth_middleware_misordered' });
-      return;
-    }
+  const membershipOf = async (principal: Principal, organisationId: string, context?: MembershipContext) =>
+    toVerdict(await isMemberOf(principal, organisationId, context));
 
-    const raw = req.headers['x-org-id'];
-    const organisationId = Array.isArray(raw) ? raw[0] : raw;
-    if (typeof organisationId !== 'string' || organisationId.trim() === '') {
-      res.status(403).json({ error: 'organisation_required' });
-      return;
-    }
+  /**
+   * M3/M4: the organisation comes from `orgFrom` (path, query or body) when the route names one, else `x-org-id`; a real
+   * `x-org-identifier` alone is enough (the install placeholder counts as absent). Orgs' answer decides: the organisation
+   * it resolved is handed to the handler as `req.orgIdfr`, `ORG_SCOPE_MISMATCH` passes through, every other refusal is
+   * `not_a_member_of_organisation`, and only an unknown answer is 503.
+   */
+  const membershipHandler =
+    (opts: OrgMembershipOptions = {}): ExpressLikeHandler =>
+    async (req: ExpressLikeRequest, res: ExpressLikeResponse, next: () => void) => {
+      const principal = (req as ExpressLikeRequest & { principal?: Principal }).principal;
+      if (!principal) {
+        // Wiring error, not a caller error: requireOrgMembership without requireAuth.
+        res.status(500).json({ error: 'auth_middleware_misordered' });
+        return;
+      }
+      const decision = await decideMembership(
+        req.headers,
+        opts.orgFrom ? opts.orgFrom(req as never) : null,
+        opts,
+        (organisationId, context) => membershipOf(principal, organisationId, context),
+      );
+      if (!decision.ok) {
+        res.status(decision.status).json(decision.body);
+        return;
+      }
+      const verdicted = req as ExpressLikeRequest & { membership?: MembershipVerdict; orgIdfr?: number };
+      verdicted.membership = decision.verdict;
+      if (decision.verdict.orgIdfr !== null) verdicted.orgIdfr = decision.verdict.orgIdfr;
+      next();
+    };
 
-    let member: boolean;
-    try {
-      member = await isMemberOf(principal, organisationId);
-    } catch {
-      res.status(503).json({ error: 'membership_check_unavailable' });
-      return;
-    }
-
-    if (!member) {
-      // 403, not 401. The credential is good and the action is not permitted; a 401
-      // makes the app retry a refresh that cannot possibly help.
-      res.status(403).json({ error: 'not_a_member_of_organisation' });
-      return;
-    }
-
-    next();
-  };
+  /**
+   * Organisation membership. Mount this AFTER requireAuth on org-scoped routes only. The organisation headers are passed
+   * through untouched: this reads them and adds a verdict, never sets or clears organisation context. Omitting them is
+   * NOT a bypass: a route that asks for this check refuses when no organisation is named.
+   */
+  const requireOrgMembership: ExpressLikeHandler = membershipHandler();
 
   return {
     requireAuth,
     requireOrgMembership,
     verify: resolve,
-    isMemberOfOrganisation: async (principal: Principal, organisationId: string) =>
-      Boolean(await isMemberOf(principal, organisationId)),
+    isMemberOfOrganisation: async (principal: Principal, organisationId: string, context?: MembershipContext) =>
+      (await membershipOf(principal, organisationId, context)).standing,
+    membershipOf,
+    requireOrgMembershipWith: (opts: OrgMembershipOptions) => membershipHandler(opts),
     invalidate(token: string) {
       positive.delete(token);
       negative.delete(token);

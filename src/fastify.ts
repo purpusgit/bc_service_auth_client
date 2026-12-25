@@ -1,4 +1,5 @@
 import type { AuthClient, Principal } from './index';
+import { decideMembership, type OrgMembershipOptions } from './membership';
 
 /*
  * The Fastify adapter.
@@ -57,6 +58,8 @@ export interface FastifyAuth {
   requireAuth: FastifyLikeHandler;
   /** Mount AFTER requireAuth, on organisation-scoped routes only. */
   requireOrgMembership: FastifyLikeHandler;
+  /** requireOrgMembership with options (`membersOnly`, `orgFrom`), as on the Express side. */
+  requireOrgMembershipWith(options: OrgMembershipOptions): FastifyLikeHandler;
 }
 
 function bearerFrom(request: FastifyLikeRequest): string | null {
@@ -106,33 +109,29 @@ export function createFastifyAuth(client: AuthClient): FastifyAuth {
     // Returning without replying is how a Fastify preHandler continues. There is no next().
   };
 
-  const requireOrgMembership: FastifyLikeHandler = async (request, reply) => {
-    const principal = request.principal as Principal | undefined;
-    if (!principal) {
-      await reply.status(500).send({ error: 'auth_middleware_misordered' });
-      return;
-    }
+  const membershipHandler =
+    (opts: OrgMembershipOptions = {}): FastifyLikeHandler =>
+    async (request, reply) => {
+      const principal = request.principal as Principal | undefined;
+      if (!principal) {
+        await reply.status(500).send({ error: 'auth_middleware_misordered' });
+        return;
+      }
+      const decision = await decideMembership(
+        request.headers,
+        opts.orgFrom ? opts.orgFrom(request as never) : null,
+        opts,
+        (organisationId, context) => client.membershipOf(principal, organisationId, context),
+      );
+      if (!decision.ok) {
+        await reply.status(decision.status).send(decision.body);
+        return;
+      }
+      request.membership = decision.verdict;
+      if (decision.verdict.orgIdfr !== null) request.orgIdfr = decision.verdict.orgIdfr;
+      // Organisation headers are untouched: validated, never substituted.
+    };
+  const requireOrgMembership = membershipHandler();
 
-    const raw = request.headers['x-org-id'];
-    const organisationId = Array.isArray(raw) ? raw[0] : raw;
-    if (typeof organisationId !== 'string' || organisationId.trim() === '') {
-      await reply.status(403).send({ error: 'organisation_required' });
-      return;
-    }
-
-    let member: boolean;
-    try {
-      member = await client.isMemberOfOrganisation(principal, organisationId);
-    } catch {
-      await reply.status(503).send({ error: 'membership_check_unavailable' });
-      return;
-    }
-    if (!member) {
-      await reply.status(403).send({ error: 'not_a_member_of_organisation' });
-      return;
-    }
-    // Organisation headers are untouched: validated, never substituted.
-  };
-
-  return { requireAuth, requireOrgMembership };
+  return { requireAuth, requireOrgMembership, requireOrgMembershipWith: (opts) => membershipHandler(opts) };
 }

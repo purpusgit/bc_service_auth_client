@@ -272,3 +272,22 @@ This is the donor's shape and it is better than a per-route flag: a deliberate e
 - **Node ≥ 18** — uses native `fetch` and `AbortSignal.timeout`, so there is no HTTP dependency.
 - Compiled to **CommonJS**, which both the CommonJS services and the ESM ones can consume.
 - `createAuthClient` takes a second `internals` argument used only by the conformance suite to drive the clock. Production callers pass one argument.
+
+## Organisation membership from orgs (membership check spec rev 4, M3 and M4)
+
+`orgsMembership({ orgsBaseUrl, timeoutMs = 3000 })` is a ready-made `isMemberOf`. It asks service_orbit_orgs' `GET /client/org-membership` as the caller, forwarding `Authorization`, `x-org-id`, `x-org-identifier` and `x-flavor-code`.
+
+| Orgs answers | The guard answers |
+|---|---|
+| 200, member or admin | next(), with `req.orgIdfr` (the organisation orgs resolved) and `req.membership` |
+| 200, admin only, on a `membersOnly` route | 403 `not_a_member_of_organisation` |
+| 403 `ORG_SCOPE_MISMATCH` | 403 `ORG_SCOPE_MISMATCH` |
+| any other 403 | 403 `not_a_member_of_organisation` |
+| 400 | 403 `organisation_required` |
+| 401 | 401 `invalid_token` |
+| a timeout, a 5xx or an answer it can't read | 503 `membership_check_unavailable` |
+
+- **No organisation named:** neither `x-org-id` nor a real `x-org-identifier` (the install placeholder `something` counts as absent) gives 403 `organisation_required`.
+- **Cache:** keyed by user, both headers as sent and the flavour. A yes is kept 60 s, a no 5 s, a 401 or an unknown answer never. Concurrent asks for one key share one call.
+- **Options:** `requireOrgMembershipWith({ membersOnly, orgFrom })`. `orgFrom(req)` names the organisation when it comes from the path, query or body, and that value is what orgs is asked about.
+- **Compatible:** a two-argument predicate answering a boolean behaves as before (Rule 66).
