@@ -85,6 +85,10 @@ export function createFastifyAuth(client: AuthClient): FastifyAuth {
 
     const result = await client.verify(token);
 
+    if (result.kind === 'refused' && result.suspended) {
+      await reply.status(403).send({ error: 'account_suspended', ...result.suspended });
+      return;
+    }
     if (result.kind === 'refused') {
       await reply.status(401).send({ error: 'invalid_token' });
       return;

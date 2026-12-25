@@ -22,10 +22,35 @@
  * the negative cache for 5 seconds per token while it flaps.
  */
 
+/**
+ * M3 C2.6 (specs central-moderation/spec-mod-m3-suspension.md): service_auth answers 403 `ACCOUNT_SUSPENDED` for a
+ * suspended account. The credential WAS judged, so it is a refusal, not indeterminate; it carries what the app's
+ * suspension screen shows. Only these three fields are taken from auth's body, never the rest of it.
+ */
+export interface Suspension {
+  code: 'ACCOUNT_SUSPENDED';
+  reason_code: string | null;
+  expires_at: string | null;
+}
+
 export type Introspection =
   | { kind: 'verified'; userId: string }
-  | { kind: 'refused' }
+  | { kind: 'refused'; suspended?: Suspension }
   | { kind: 'indeterminate'; reason: string };
+
+/** The suspension in a 403 body, or null when the 403 is anything else (auth refusing us, the caller). */
+export function suspensionFrom(body: unknown): Suspension | null {
+  const b = body as { code?: unknown; data?: { code?: unknown } } | null;
+  const src = (b && typeof b === 'object' && b.code === 'ACCOUNT_SUSPENDED' ? b : b?.data) as
+    | { code?: unknown; reason_code?: unknown; expires_at?: unknown }
+    | undefined;
+  if (!src || typeof src !== 'object' || src.code !== 'ACCOUNT_SUSPENDED') return null;
+  return {
+    code: 'ACCOUNT_SUSPENDED',
+    reason_code: typeof src.reason_code === 'string' ? src.reason_code : null,
+    expires_at: typeof src.expires_at === 'string' ? src.expires_at : null,
+  };
+}
 
 export async function introspect(
   authServiceBaseUrl: string,
@@ -50,6 +75,18 @@ export async function introspect(
   // 401 is the ONLY status that means "this credential is bad". A 403 means the auth
   // service refused us, the caller — that is our configuration problem, not the user's.
   if (res.status === 401) return { kind: 'refused' };
+
+  // C2.6: a 403 that names a suspension is auth judging the person, not refusing us.
+  if (res.status === 403) {
+    let forbidden: unknown = null;
+    try {
+      forbidden = await res.json();
+    } catch {
+      /* not a suspension */
+    }
+    const suspended = suspensionFrom(forbidden);
+    if (suspended) return { kind: 'refused', suspended };
+  }
 
   if (!res.ok) {
     return { kind: 'indeterminate', reason: `auth service answered ${res.status}` };

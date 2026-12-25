@@ -40,14 +40,15 @@ export type ExpressLikeHandler = (
   next: () => void,
 ) => void | Promise<void>;
 
-import { introspect, type Introspection } from './introspect';
+import { introspect, suspensionFrom, type Introspection, type Suspension } from './introspect';
 import { TtlCache } from './cache';
 
 export type { Introspection };
 export { TtlCache } from './cache';
 export { createFastifyAuth } from './fastify';
 export type { FastifyAuth, FastifyLikeRequest, FastifyLikeReply } from './fastify';
-export { introspect };
+export { introspect, suspensionFrom };
+export type { Suspension };
 
 /**
  * Positive cache lifetime. THIS IS A SECURITY PARAMETER, NOT A TUNING KNOB, and it is
@@ -187,7 +188,7 @@ export interface AuthClient {
 
 export type Resolution =
   | { kind: 'verified'; principal: Principal }
-  | { kind: 'refused' }
+  | { kind: 'refused'; suspended?: Suspension }
   | { kind: 'indeterminate'; reason: string };
 
 /**
@@ -252,13 +253,15 @@ export function createAuthClient(
   // 60 seconds is the revocation reach, and serving past it silently extends it.
   const now = internals.now ?? Date.now;
   const positive = new TtlCache<Principal>(MAX_ENTRIES, POSITIVE_TTL_MS, now);
-  const negative = new TtlCache<true>(MAX_ENTRIES, NEGATIVE_TTL_MS, now);
+  // A refusal, with the suspension when it was one (C2.6), so a cached refusal answers as the first did.
+  const negative = new TtlCache<true | Suspension>(MAX_ENTRIES, NEGATIVE_TTL_MS, now);
   const inFlight = new Map<string, Promise<Resolution>>();
 
   async function resolve(token: string): Promise<Resolution> {
     const warm = positive.get(token);
     if (warm) return { kind: 'verified', principal: warm };
-    if (negative.get(token)) return { kind: 'refused' };
+    const refusedBefore = negative.get(token);
+    if (refusedBefore) return refusedBefore === true ? { kind: 'refused' } : { kind: 'refused', suspended: refusedBefore };
 
     const existing = inFlight.get(token);
     if (existing) return existing;
@@ -267,8 +270,8 @@ export function createAuthClient(
       const outcome = await introspect(baseUrl, token, timeoutMs);
 
       if (outcome.kind === 'refused') {
-        negative.set(token, true);
-        return { kind: 'refused' };
+        negative.set(token, outcome.suspended ?? true);
+        return outcome.suspended ? { kind: 'refused', suspended: outcome.suspended } : { kind: 'refused' };
       }
 
       if (outcome.kind === 'indeterminate') {
@@ -349,6 +352,12 @@ export function createAuthClient(
     }
 
     const result = await resolve(header.slice(7));
+
+    if (result.kind === 'refused' && result.suspended) {
+      // C2.6: 403, not 401 (an app refreshes on 401); the app routes it to its suspension screen (M3 C7).
+      res.status(403).json({ error: 'account_suspended', ...result.suspended });
+      return;
+    }
 
     if (result.kind === 'refused') {
       res.status(401).json({ error: 'invalid_token' });
