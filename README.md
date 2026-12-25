@@ -43,11 +43,12 @@ router.get('/org/things', auth.requireAuth, auth.requireOrgMembership, h); // or
 
 **If any route is,** mount `requireOrgMembership` after `requireAuth` on that route and supply a predicate that answers *is this principal a member of this organisation* — never *may they do this*. **Today no service can supply a real one** — see below — so if you believe a route of yours needs it, that is a finding to report rather than a predicate to write.
 
-### 4. What does this service do today on the four failure states, and which of them change?
+### 4. What does this service do today on the five failure states, and which of them change?
 
 | State | This package | What to check in your service |
 |---|---|---|
 | credential refused | `401` | were you already returning 401, or 500? |
+| **account suspended** (auth's 403 `ACCOUNT_SUSPENDED`) | **`403`** `{ error: 'account_suspended', code, reason_code, expires_at }`, cached 5 s like a refusal | pass it to the app unchanged: the app shows its suspension screen on it (M3 C2.6, C7) |
 | **auth service unreachable / 5xx / timeout** | **`503`** | anything treating this as "bad token" will stop doing so — including clients that retry a token refresh |
 | principal verified, **no local row** | **`401`, never a placeholder identity** | **the behaviour change most likely to surprise you** |
 | organisation not named on an org-scoped route | `403` | omitting the header is not a bypass |
